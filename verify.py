@@ -242,6 +242,7 @@ async def main():
                 "markers":[{"id":f"n{i}","name":f"Local {i}","type":"vila","desc":"","x":(i%10)*90,"y":(i//10)*300} for i in range(20)],
                 "routes":[{"id":f"r{i}_{j}","a":f"n{i}","b":f"n{j}"} for i in range(20) for j in range(i+1,20)]}
             await upload_json(page,"dense-map.json",dense_map)
+            await page.wait_for_function("() => document.getElementById('toast').textContent.includes('Mapa importado: Grafo denso')",timeout=5000)
             st=await state(page)
             check("grafo denso não dispara busca exponencial",st["longestPathLimited"] and not st["longestPathComplete"],f'nome={st["name"]}, locais={st["markerCount"]}, limitado={st["longestPathLimited"]}, completo={st["longestPathComplete"]}, toast={await page.locator("#toast").inner_text()}')
 
@@ -250,9 +251,10 @@ async def main():
               localStorage.removeItem('mapforge_current_v1');
             }""")
             await page.reload()
+            await page.wait_for_function("() => window.MF && window.MF.getState().name === 'Reino de Aurel'",timeout=5000)
             st=await state(page)
             check("armazenamento local corrompido recupera mapa de exemplo",
-                  st["name"]=="Reino de Aurel" and st["markerCount"]==7)
+                  st["name"]=="Reino de Aurel" and st["markerCount"]==7,f'nome={st["name"]}, locais={st["markerCount"]}')
 
             await page.set_viewport_size({"width":390,"height":844})
             overflow=await page.evaluate("() => document.documentElement.scrollWidth-document.documentElement.clientWidth")
