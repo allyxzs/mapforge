@@ -170,7 +170,7 @@ async def main():
             check("JSON de outro app rejeitado sem alterar mapa",st["markerCount"]==before["markerCount"] and st["name"]==before["name"])
             check("toast identifica app incompatível","não é do MapForge" in await page.locator("#toast").inner_text())
 
-            await upload_json(page,"broken.json",b"isto não é um JSON {")
+            await upload_json(page,"broken.json","isto não é um JSON {".encode("utf-8"))
             st=await state(page)
             check("JSON malformado rejeitado",st["markerCount"]==before["markerCount"])
             check("toast identifica JSON inválido","JSON válido" in await page.locator("#toast").inner_text())
