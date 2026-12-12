@@ -166,11 +166,13 @@ async def main():
 
             before=await state(page)
             await upload_json(page,"other.json",{"app":"questforge","version":"1.0.0","name":"X","markers":[],"routes":[]})
+            await page.wait_for_function("() => document.getElementById('toast').textContent.includes('Esse JSON não é do MapForge.')",timeout=5000)
             st=await state(page)
             check("JSON de outro app rejeitado sem alterar mapa",st["markerCount"]==before["markerCount"] and st["name"]==before["name"])
             check("toast identifica app incompatível","não é do MapForge" in await page.locator("#toast").inner_text())
 
             await upload_json(page,"broken.json","isto não é um JSON {".encode("utf-8"))
+            await page.wait_for_function("() => document.getElementById('toast').textContent.includes('Esse arquivo não é um JSON válido.')",timeout=5000)
             st=await state(page)
             check("JSON malformado rejeitado",st["markerCount"]==before["markerCount"])
             check("toast identifica JSON inválido","JSON válido" in await page.locator("#toast").inner_text())
@@ -178,27 +180,32 @@ async def main():
             invalid_type={"app":"mapforge","version":"1.1.0","name":"Mapa ruim","markers":[
                 {"id":"a","name":"Local","type":"vulcao-inexistente","desc":"","x":10,"y":10}],"routes":[]}
             await upload_json(page,"invalid-type.json",invalid_type)
+            await page.wait_for_function("() => document.getElementById('toast').textContent.includes('Tipo de local inválido')",timeout=5000)
             check("tipo de local desconhecido rejeitado",(await state(page))["markerCount"]==before["markerCount"])
 
             duplicate_ids={"app":"mapforge","version":"1.1.0","name":"Mapa duplicado","markers":[
                 {"id":"a","name":"Um","type":"vila","desc":"","x":10,"y":10},
                 {"id":"a","name":"Dois","type":"cidade","desc":"","x":20,"y":20}],"routes":[]}
             await upload_json(page,"duplicate-ids.json",duplicate_ids)
+            await page.wait_for_function("() => document.getElementById('toast').textContent.includes('Identificador de local duplicado')",timeout=5000)
             check("IDs duplicados rejeitados",(await state(page))["markerCount"]==before["markerCount"])
 
             invalid_route={"app":"mapforge","version":"1.1.0","name":"Rota órfã","markers":[
                 {"id":"a","name":"Um","type":"vila","desc":"","x":10,"y":10}],
                 "routes":[{"id":"r1","a":"a","b":"nao-existe"}]}
             await upload_json(page,"invalid-route.json",invalid_route)
+            await page.wait_for_function("() => document.getElementById('toast').textContent.includes('aponta para um local inexistente')",timeout=5000)
             check("rotas com referências inexistentes rejeitadas",(await state(page))["markerCount"]==before["markerCount"])
 
             invalid_coordinates={"app":"mapforge","version":"1.1.0","name":"Coordenada ruim","markers":[
                 {"id":"a","name":"Um","type":"vila","desc":"","x":9999,"y":10}],"routes":[]}
             await upload_json(page,"invalid-coordinates.json",invalid_coordinates)
+            await page.wait_for_function("() => document.getElementById('toast').textContent.includes('Coordenadas inválidas')",timeout=5000)
             check("coordenadas fora do mapa rejeitadas",(await state(page))["markerCount"]==before["markerCount"])
 
             future_version={"app":"mapforge","version":"2.0.0","name":"Futuro","markers":[],"routes":[]}
             await upload_json(page,"future-version.json",future_version)
+            await page.wait_for_function("() => document.getElementById('toast').textContent.includes('Versão do arquivo incompatível')",timeout=5000)
             check("versão principal incompatível rejeitada",(await state(page))["markerCount"]==before["markerCount"])
 
             valid_map={
@@ -209,6 +216,7 @@ async def main():
                     {"id":"t3","name":"Lago Teste","type":"lago","desc":"Lago de teste.","x":700,"y":500}],
                 "routes":[{"id":"tr1","a":"t1","b":"t2"},{"id":"tr2","a":"t2","b":"t3"}]}
             await upload_json(page,"valid-map.json",valid_map)
+            await page.wait_for_function("() => document.getElementById('toast').textContent.includes('Mapa importado: Reino de Teste')",timeout=5000)
             st=await state(page)
             check("import válido cria mapa",st["name"]=="Reino de Teste" and st["markerCount"]==3)
 
