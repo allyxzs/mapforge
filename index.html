@@ -119,7 +119,7 @@
             <select id="addType" title="Tipo do novo local"></select>
             <span class="muted" id="modeHint">Clique num marcador para selecionar. Arraste para mover.</span>
           </div>
-          <div class="mapwrap"><canvas id="mapCanvas" width="960" height="600"></canvas></div>
+          <div class="mapwrap"><canvas id="mapCanvas" width="960" height="600" role="img" aria-label="Mapa-múndi interativo do editor"></canvas></div>
           <p class="muted">Cada quadrado da grade vale 40 km. A distância de uma rota é medida em linha reta entre os marcadores.</p>
         </div>
         <div class="card" style="margin-top:14px">
@@ -134,8 +134,8 @@
         </div>
         <div class="card" style="margin-top:14px">
           <h2>✏️ Editar local <span id="editIdLabel" class="muted"></span></h2>
-          <label>Nome do local<input id="f-name" type="text" style="width:100%"></label>
-          <label>Descrição<textarea id="f-desc"></textarea></label>
+          <label>Nome do local<input id="f-name" type="text" maxlength="80" style="width:100%"></label>
+          <label>Descrição<textarea id="f-desc" maxlength="2000"></textarea></label>
           <div class="row2">
             <div><label>Tipo<select id="f-type" style="width:100%"></select></label></div>
             <div><label>Posição<input id="f-pos" type="text" style="width:100%" readonly></label></div>
@@ -184,7 +184,7 @@
       </div>
       <div class="card">
         <h2>🗺️ Rota no mapa</h2>
-        <div class="mapwrap"><canvas id="travelCanvas" width="960" height="600"></canvas></div>
+        <div class="mapwrap"><canvas id="travelCanvas" width="960" height="600" role="img" aria-label="Mapa com a rota da viagem selecionada"></canvas></div>
         <p class="muted">O passo atual fica com o anel azul. Ritmo de viagem: 40 km por dia.</p>
       </div>
     </div>
@@ -281,6 +281,12 @@ function iconInto(canvas, type){
 
 /* ================= Dados ================= */
 const MAP_W=960, MAP_H=600, KM_POR_DIA=40;
+const APP_VERSION="1.1.0";
+const MAX_MARKERS=500, MAX_ROUTES=2000;
+const MAX_NAME_LENGTH=80, MAX_DESC_LENGTH=2000;
+const MAX_LONGEST_PATH_NODES=18, MAX_LONGEST_PATH_STATES=50000;
+const ID_PATTERN=/^[A-Za-z0-9_-]{1,80}$/;
+
 function exampleMap(){
   return { id:"m1", name:"Reino de Aurel", counter:8, markers:[
     { id:"l1", name:"Vila do Porto", type:"vila", desc:"Vila de pescadores na costa sul.", x:120, y:420 },
@@ -298,18 +304,94 @@ function exampleMap(){
 }
 const LS_SETS="mapforge_sets_v1", LS_CUR="mapforge_current_v1", LS_LIB="mapforge_library_v1";
 let sets=[], currentId=null, selId=null, mode="select", routeFromId=null;
-let travel={ from:null, to:null, path:[], dist:0, days:0, idx:0, active:false, arrived:false };
+let travel=emptyTravel(), loadWarning="", stateRevision=0, longestPathCache=null;
 
+function emptyTravel(){
+  return { from:null, to:null, path:[], dist:0, days:0, idx:0, active:false, arrived:false };
+}
+function makeId(prefix){
+  return prefix+Date.now().toString(36)+Math.random().toString(36).slice(2,10);
+}
+function normalizeMapRecord(raw, requireApp=false){
+  if(!raw||typeof raw!=="object"||Array.isArray(raw)) return {ok:false,error:"O arquivo não contém um objeto de mapa."};
+  if(requireApp&&raw.app!=="mapforge") return {ok:false,error:"Esse JSON não é do MapForge."};
+  if(requireApp&&raw.version!=null&&(typeof raw.version!=="string"||!/^1\.\d+\.\d+$/.test(raw.version)))
+    return {ok:false,error:"Versão do arquivo incompatível. Importe um mapa MapForge da série 1.x."};
+  if(!Array.isArray(raw.markers)||!Array.isArray(raw.routes))
+    return {ok:false,error:"O mapa precisa conter listas de locais e rotas."};
+  if(raw.markers.length>MAX_MARKERS) return {ok:false,error:"O mapa excede o limite de "+MAX_MARKERS+" locais."};
+  if(raw.routes.length>MAX_ROUTES) return {ok:false,error:"O mapa excede o limite de "+MAX_ROUTES+" rotas."};
+  const name=typeof raw.name==="string"?raw.name.trim():"";
+  if(!name||name.length>MAX_NAME_LENGTH) return {ok:false,error:"O nome do mapa é obrigatório e deve ter até "+MAX_NAME_LENGTH+" caracteres."};
+  const markers=[], markerIds=new Set(), routeIds=new Set(), pairs=new Set();
+  let maxCounter=0;
+  for(let i=0;i<raw.markers.length;i++){
+    const m=raw.markers[i];
+    if(!m||typeof m!=="object"||Array.isArray(m)) return {ok:false,error:"Local "+(i+1)+" possui estrutura inválida."};
+    if(typeof m.id!=="string"||!ID_PATTERN.test(m.id)) return {ok:false,error:"Local "+(i+1)+" possui identificador inválido."};
+    if(markerIds.has(m.id)) return {ok:false,error:"Identificador de local duplicado: "+m.id+"."};
+    if(!Object.prototype.hasOwnProperty.call(TYPES,m.type)) return {ok:false,error:"Tipo de local inválido no item "+(i+1)+"."};
+    if(typeof m.name!=="string"||!m.name.trim()||m.name.trim().length>MAX_NAME_LENGTH)
+      return {ok:false,error:"O nome do local "+(i+1)+" é inválido ou muito longo."};
+    if(m.desc!=null&&typeof m.desc!=="string") return {ok:false,error:"Descrição inválida no local "+m.id+"."};
+    const desc=m.desc||"";
+    if(desc.length>MAX_DESC_LENGTH) return {ok:false,error:"A descrição do local "+m.id+" excede "+MAX_DESC_LENGTH+" caracteres."};
+    if(typeof m.x!=="number"||!Number.isFinite(m.x)||m.x<0||m.x>MAP_W||
+       typeof m.y!=="number"||!Number.isFinite(m.y)||m.y<0||m.y>MAP_H)
+      return {ok:false,error:"Coordenadas inválidas no local "+m.id+"."};
+    markerIds.add(m.id);
+    const sequence=/^l(\d+)$/.exec(m.id);
+    if(sequence) maxCounter=Math.max(maxCounter,Number(sequence[1]));
+    markers.push({id:m.id,name:m.name.trim(),type:m.type,desc:desc,x:Math.round(m.x),y:Math.round(m.y)});
+  }
+  for(let i=0;i<raw.routes.length;i++){
+    const r=raw.routes[i];
+    if(!r||typeof r!=="object"||Array.isArray(r)) return {ok:false,error:"Rota "+(i+1)+" possui estrutura inválida."};
+    if(typeof r.id!=="string"||!ID_PATTERN.test(r.id)) return {ok:false,error:"Rota "+(i+1)+" possui identificador inválido."};
+    if(routeIds.has(r.id)) return {ok:false,error:"Identificador de rota duplicado: "+r.id+"."};
+    if(typeof r.a!=="string"||typeof r.b!=="string"||!markerIds.has(r.a)||!markerIds.has(r.b))
+      return {ok:false,error:"A rota "+r.id+" aponta para um local inexistente."};
+    if(r.a===r.b) return {ok:false,error:"A rota "+r.id+" conecta um local a ele mesmo."};
+    const pair=[r.a,r.b].sort().join("::");
+    if(pairs.has(pair)) return {ok:false,error:"Há rotas duplicadas entre os mesmos locais."};
+    routeIds.add(r.id); pairs.add(pair);
+  }
+  const routes=raw.routes.map(r=>({id:r.id,a:r.a,b:r.b}));
+  const counter=Number.isSafeInteger(raw.counter)&&raw.counter>=0?Math.max(raw.counter,maxCounter):maxCounter;
+  const mapId=typeof raw.id==="string"&&ID_PATTERN.test(raw.id)?raw.id:makeId("m");
+  return {ok:true,map:{id:mapId,name:name,counter:counter,markers:markers,routes:routes}};
+}
 function load(){
-  try{ sets=JSON.parse(localStorage.getItem(LS_SETS)||"null")||[]; }catch(e){ sets=[]; }
-  if(!sets.length){ sets=[exampleMap()]; }
-  currentId=localStorage.getItem(LS_CUR)||sets[0].id;
+  sets=[];loadWarning="";
+  try{
+    const stored=localStorage.getItem(LS_SETS);
+    if(stored){
+      const parsed=JSON.parse(stored);
+      if(Array.isArray(parsed)){
+        parsed.forEach(raw=>{
+          const result=normalizeMapRecord(raw,false);
+          if(result.ok) sets.push(result.map);
+          else loadWarning="Alguns mapas salvos estavam inválidos e foram ignorados. Importe um backup JSON para recuperá-los.";
+        });
+      }else loadWarning="Os dados locais estavam em formato inválido. Um mapa de exemplo foi carregado.";
+    }
+  }catch(e){loadWarning="Não foi possível ler os mapas salvos. Um mapa de exemplo foi carregado.";}
+  if(!sets.length) sets=[exampleMap()];
+  try{currentId=localStorage.getItem(LS_CUR)||sets[0].id;}
+  catch(e){currentId=sets[0].id;}
   if(!sets.some(s=>s.id===currentId)) currentId=sets[0].id;
-  const cur=curSet(); selId=cur.markers.length?cur.markers[0].id:null;
+  const cur=curSet();selId=cur.markers.length?cur.markers[0].id:null;
 }
 function save(){
-  localStorage.setItem(LS_SETS, JSON.stringify(sets));
-  localStorage.setItem(LS_CUR, currentId);
+  stateRevision++;longestPathCache=null;travel=emptyTravel();
+  try{
+    localStorage.setItem(LS_SETS,JSON.stringify(sets));
+    localStorage.setItem(LS_CUR,currentId);
+    return true;
+  }catch(e){
+    toast("Não foi possível salvar no navegador. Exporte seu mapa JSON para não perder as alterações.");
+    return false;
+  }
 }
 function curSet(){ return sets.find(s=>s.id===currentId)||sets[0]; }
 function markerById(id){ return curSet().markers.find(m=>m.id===id); }
@@ -321,19 +403,42 @@ function orphans(){
   return curSet().markers.filter(m=>!linked.has(m.id));
 }
 function longestPath(){
-  // maior caminho simples (DFS, sem repetir locais)
-  const adj={}; curSet().markers.forEach(m=>adj[m.id]=[]);
-  curSet().routes.forEach(r=>{ adj[r.a].push({to:r.b,d:routeDist(r)}); adj[r.b].push({to:r.a,d:routeDist(r)}); });
-  let best={nodes:[],dist:0};
-  function dfs(id, visited, nodes, d){
-    if(d>best.dist) best={nodes:nodes.slice(),dist:d};
-    for(const e of adj[id]) if(!visited.has(e.to)){
-      visited.add(e.to); nodes.push(e.to); dfs(e.to, visited, nodes, d+e.d);
-      nodes.pop(); visited.delete(e.to);
+  const cacheKey=currentId+":"+stateRevision;
+  if(longestPathCache&&longestPathCache.key===cacheKey) return longestPathCache.value;
+  const cur=curSet();
+  if(cur.markers.length>MAX_LONGEST_PATH_NODES){
+    const limited={nodes:[],dist:0,complete:false,limited:true,explored:0};
+    longestPathCache={key:cacheKey,value:limited};return limited;
+  }
+  const adj=new Map(cur.markers.map(m=>[m.id,[]]));
+  cur.routes.forEach(r=>{
+    const d=routeDist(r);
+    if(adj.has(r.a)&&adj.has(r.b)){
+      adj.get(r.a).push({to:r.b,d:d});adj.get(r.b).push({to:r.a,d:d});
+    }
+  });
+  let best={nodes:[],dist:0},explored=0,complete=true;
+  function dfs(id,visited,nodes,d){
+    if(!complete)return;
+    explored++;
+    if(explored>MAX_LONGEST_PATH_STATES){complete=false;return;}
+    if(d>best.dist)best={nodes:nodes.slice(),dist:d};
+    for(const edge of adj.get(id)||[]){
+      if(!visited.has(edge.to)){
+        visited.add(edge.to);nodes.push(edge.to);
+        dfs(edge.to,visited,nodes,d+edge.d);
+        nodes.pop();visited.delete(edge.to);
+        if(!complete)return;
+      }
     }
   }
-  curSet().markers.forEach(m=>dfs(m.id, new Set([m.id]), [m.id], 0));
-  return best;
+  for(const marker of cur.markers){
+    dfs(marker.id,new Set([marker.id]),[marker.id],0);
+    if(!complete)break;
+  }
+  const value={nodes:best.nodes,dist:best.dist,complete:complete,limited:false,explored:explored};
+  longestPathCache={key:cacheKey,value:value};
+  return value;
 }
 function toast(msg){
   const t=document.getElementById("toast"); t.textContent=msg; t.style.display="block";
@@ -355,16 +460,20 @@ function renderSets(){
   sets.forEach(s=>{ const o=document.createElement("option"); o.value=s.id; o.textContent=s.name; if(s.id===currentId) o.selected=true; sel.appendChild(o); });
 }
 function renderStats(){
-  const cur=curSet(), lp=longestPath();
-  $("statsBar").innerHTML =
-    `<div class="stat"><b>${cur.markers.length}</b> locais</div>`+
-    `<div class="stat"><b>${cur.routes.length}</b> rotas</div>`+
-    `<div class="stat"><b>${totalKm()} km</b> de rotas no total</div>`+
-    `<div class="stat"><b>${lp.dist} km</b> maior rota (ponta a ponta)</div>`+
-    `<div class="stat"><b>${orphans().length}</b> locais sem rota</div>`;
-  const orph=orphans();
-  $("orphanBox").innerHTML = orph.length
-    ? `<div class="warnbox">⚠️ ${orph.length} local(is) sem rota: ${orph.map(m=>esc(m.name)).join(", ")}. Ligue rotas para conectar o mapa.</div>` : "";
+  const cur=curSet(),lp=longestPath();
+  const longestValue=lp.limited?"—":(lp.dist+" km"+(lp.complete?"":"*"));
+  const longestLabel=lp.limited?"maior caminho (limite de locais)":(lp.complete?"maior caminho simples":"maior caminho encontrado*");
+  $("statsBar").innerHTML=
+    '<div class="stat"><b>'+cur.markers.length+'</b> locais</div>'+
+    '<div class="stat"><b>'+cur.routes.length+'</b> rotas</div>'+
+    '<div class="stat"><b>'+totalKm()+' km</b> de rotas no total</div>'+
+    '<div class="stat" title="Busca exata limitada a '+MAX_LONGEST_PATH_NODES+' locais e '+MAX_LONGEST_PATH_STATES+' estados"><b>'+longestValue+'</b>'+longestLabel+'</div>'+
+    '<div class="stat"><b>'+orphans().length+'</b> locais sem rota</div>';
+  const warnings=[],orph=orphans();
+  if(orph.length)warnings.push('<div class="warnbox">⚠️ '+orph.length+' local(is) sem rota: '+orph.map(m=>esc(m.name)).join(", ")+'. Ligue rotas para conectar o mapa.</div>');
+  if(lp.limited)warnings.push('<div class="warnbox">ℹ️ A busca exata do maior caminho foi desativada acima de '+MAX_LONGEST_PATH_NODES+' locais para manter o editor responsivo.</div>');
+  else if(!lp.complete)warnings.push('<div class="warnbox">ℹ️ A busca do maior caminho atingiu o limite de processamento; o valor exibido é o melhor caminho encontrado até aqui (*).</div>');
+  $("orphanBox").innerHTML=warnings.join("");
 }
 function renderList(){
   const fType=$("filterType").value, q=$("searchBox").value.trim().toLowerCase();
@@ -390,7 +499,7 @@ function renderRoutes(){
   cur.routes.forEach(r=>{
     const a=markerById(r.a), b=markerById(r.b); if(!a||!b) return;
     const div=document.createElement("div"); div.className="routeline";
-    div.innerHTML=`<div><div class="nm">${esc(a.name)} ↔ ${esc(b.name)}</div><div class="meta">${routeDist(r)} km · ${Math.ceil(routeDist(r)/KM_POR_DIA)} dia(s) de viagem</div></div>`;
+    div.innerHTML=`<div><div class="nm">${esc(a.name)} ↔ ${esc(b.name)}</div><div class="meta">${routeDist(r)} km · ${Math.max(1,Math.ceil(routeDist(r)/KM_POR_DIA))} dia(s) de viagem</div></div>`;
     const btn=document.createElement("button"); btn.className="danger small"; btn.textContent="🗑 Excluir";
     btn.onclick=()=>{ cur.routes=cur.routes.filter(x=>x.id!==r.id); save(); renderAll(); toast("Rota excluída."); };
     div.appendChild(btn); list.appendChild(div);
@@ -408,29 +517,36 @@ function renderForm(){
     : '<p class="muted">Selecione um local para editar.</p>';
   if(m) iconInto($("previewIcon"), m.type);
 }
+function readLibrary(){
+  try{
+    const raw=JSON.parse(localStorage.getItem(LS_LIB)||"[]");
+    if(!Array.isArray(raw))return [];
+    return raw.filter(entry=>entry&&typeof entry.name==="string"&&entry.data&&normalizeMapRecord(entry.data,false).ok);
+  }catch(e){return [];}
+}
 function renderLibrary(){
-  let lib=[]; try{ lib=JSON.parse(localStorage.getItem(LS_LIB)||"[]"); }catch(e){ lib=[]; }
-  const list=$("libraryList"); list.innerHTML="";
-  if(!lib.length){ list.innerHTML='<p class="muted">Nenhum mapa salvo na biblioteca ainda.</p>'; return; }
+  const lib=readLibrary(),list=$("libraryList");list.innerHTML="";
+  if(!lib.length){list.innerHTML='<p class="muted">Nenhum mapa salvo na biblioteca ainda.</p>';return;}
   lib.forEach(entry=>{
-    const div=document.createElement("div"); div.className="routeline";
-    div.innerHTML=`<div><div class="nm">${esc(entry.name)}</div><div class="meta">${entry.markers} locais · ${entry.routes} rotas · salvo em ${esc(entry.savedAt||"")}</div></div>`;
-    const loadBtn=document.createElement("button"); loadBtn.className="ghost small"; loadBtn.textContent="Carregar";
+    const div=document.createElement("div");div.className="routeline";
+    div.innerHTML='<div><div class="nm">'+esc(entry.name)+'</div><div class="meta">'+Number(entry.markers||0)+' locais · '+Number(entry.routes||0)+' rotas · salvo em '+esc(entry.savedAt||"")+'</div></div>';
+    const loadBtn=document.createElement("button");loadBtn.className="ghost small";loadBtn.textContent="Carregar";
     loadBtn.onclick=()=>{
-      const copy=JSON.parse(JSON.stringify(entry.data));
-      copy.id="m"+Date.now(); copy.name=entry.name+" (cópia)";
-      sets.push(copy); currentId=copy.id; selId=copy.markers[0]?copy.markers[0].id:null;
-      save(); renderAll(); toast("Mapa carregado da biblioteca.");
+      const result=normalizeMapRecord(entry.data,false);
+      if(!result.ok){toast("Não foi possível carregar esse mapa: "+result.error);return;}
+      const copy=result.map;copy.id=makeId("m");copy.name=(entry.name+" (cópia)").slice(0,MAX_NAME_LENGTH);
+      sets.push(copy);currentId=copy.id;selId=copy.markers[0]?copy.markers[0].id:null;
+      save();renderAll();toast("Mapa carregado da biblioteca.");
     };
-    const delBtn=document.createElement("button"); delBtn.className="danger small"; delBtn.textContent="🗑";
+    const delBtn=document.createElement("button");delBtn.className="danger small";delBtn.textContent="🗑";
     delBtn.onclick=()=>{
-      lib=lib.filter(x=>x.name!==entry.name);
-      localStorage.setItem(LS_LIB, JSON.stringify(lib)); renderLibrary(); toast("Removido da biblioteca.");
+      const next=lib.filter(x=>x.name!==entry.name);
+      try{localStorage.setItem(LS_LIB,JSON.stringify(next));renderLibrary();toast("Removido da biblioteca.");}
+      catch(e){toast("Não foi possível atualizar a biblioteca.");}
     };
-    div.appendChild(loadBtn); div.appendChild(delBtn); list.appendChild(div);
+    div.appendChild(loadBtn);div.appendChild(delBtn);list.appendChild(div);
   });
 }
-
 /* ================= Desenho do mapa ================= */
 function drawMap(canvas, pathSet, currentId){
   const ctx=canvas.getContext("2d");
@@ -491,10 +607,12 @@ function hitMarker(p){
 let dragId=null;
 function bindCanvas(canvas){
   canvas.addEventListener("pointerdown", ev=>{
+    if(ev.pointerType==="mouse"&&ev.button!==0)return;
     const p=canvasPos(canvas, ev), m=hitMarker(p);
     if(mode==="add"){
-      const type=$("addType").value;
       const cur=curSet();
+      if(cur.markers.length>=MAX_MARKERS){toast("Limite de "+MAX_MARKERS+" locais por mapa atingido.");return;}
+      const type=$("addType").value;
       const nm={ id:"l"+(++cur.counter), name:"Novo local "+cur.counter, type, desc:"", x:Math.max(20,Math.min(MAP_W-20,p.x)), y:Math.max(20,Math.min(MAP_H-20,p.y)) };
       cur.markers.push(nm); selId=nm.id; save(); renderAll();
       toast("Local adicionado: "+nm.name);
@@ -518,41 +636,48 @@ function bindCanvas(canvas){
     drawMap($("mapCanvas"), new Set(), null); drawMap($("travelCanvas"), new Set(), null);
     $("f-pos").value=`x ${m.x} · y ${m.y}`;
   });
-  canvas.addEventListener("pointerup", ()=>{
-    if(dragId){ dragId=null; save(); renderAll(); }
-  });
+  const finishDrag=()=>{if(dragId){dragId=null;save();renderAll();}};
+  canvas.addEventListener("pointerup",finishDrag);
+  canvas.addEventListener("pointercancel",finishDrag);
 }
-function addRoute(aId, bId){
-  const cur=curSet();
+function addRoute(aId,bId){
+  const cur=curSet(),a=markerById(aId),b=markerById(bId);
+  if(!a||!b){toast("Escolha dois locais válidos.");return false;}
+  if(cur.routes.length>=MAX_ROUTES){toast("Limite de "+MAX_ROUTES+" rotas por mapa atingido.");return false;}
   if(cur.routes.some(r=>(r.a===aId&&r.b===bId)||(r.a===bId&&r.b===aId))){
-    toast("Essa rota já existe."); return false;
+    toast("Essa rota já existe.");return false;
   }
-  const a=markerById(aId), b=markerById(bId);
-  cur.routes.push({ id:"r"+Date.now(), a:aId, b:bId });
-  save(); toast(`Rota ligada: ${a.name} ↔ ${b.name} (${dist(a,b)} km).`);
+  cur.routes.push({id:makeId("r"),a:aId,b:bId});
+  save();toast("Rota ligada: "+a.name+" ↔ "+b.name+" ("+dist(a,b)+" km).");
   return true;
 }
-
 /* ================= Viagem (Dijkstra) ================= */
-function dijkstra(fromId, toId){
-  const cur=curSet();
-  const adj={}; cur.markers.forEach(m=>adj[m.id]=[]);
-  cur.routes.forEach(r=>{ const d=routeDist(r); adj[r.a].push({to:r.b,d}); adj[r.b].push({to:r.a,d}); });
-  const distMap={}, prev={}, done=new Set();
-  cur.markers.forEach(m=>distMap[m.id]=Infinity);
-  distMap[fromId]=0;
+function dijkstra(fromId,toId){
+  const cur=curSet(),adj=new Map(cur.markers.map(m=>[m.id,[]]));
+  if(!adj.has(fromId)||!adj.has(toId))return null;
+  cur.routes.forEach(r=>{
+    if(!adj.has(r.a)||!adj.has(r.b))return;
+    const d=routeDist(r);
+    adj.get(r.a).push({to:r.b,d:d});adj.get(r.b).push({to:r.a,d:d});
+  });
+  const distMap=new Map(cur.markers.map(m=>[m.id,Infinity]));
+  const prev=new Map(),done=new Set();
+  distMap.set(fromId,0);
   while(true){
-    let u=null, best=Infinity;
-    for(const id in distMap) if(!done.has(id)&&distMap[id]<best){ best=distMap[id]; u=id; }
-    if(u===null) break;
-    if(u===toId) break;
+    let u=null,best=Infinity;
+    for(const [id,value] of distMap)if(!done.has(id)&&value<best){best=value;u=id;}
+    if(u===null)break;
+    if(u===toId)break;
     done.add(u);
-    for(const e of adj[u]) if(distMap[u]+e.d<distMap[e.to]){ distMap[e.to]=distMap[u]+e.d; prev[e.to]=u; }
+    for(const edge of adj.get(u)){
+      const candidate=distMap.get(u)+edge.d;
+      if(candidate<distMap.get(edge.to)){distMap.set(edge.to,candidate);prev.set(edge.to,u);}
+    }
   }
-  if(distMap[toId]===Infinity) return null;
-  const path=[toId]; let c=toId;
-  while(prev[c]){ c=prev[c]; path.unshift(c); }
-  return { path, dist:distMap[toId] };
+  if(distMap.get(toId)===Infinity)return null;
+  const path=[toId];let cursor=toId;
+  while(prev.has(cursor)){cursor=prev.get(cursor);path.unshift(cursor);}
+  return {path:path,dist:distMap.get(toId)};
 }
 function renderTravel(){
   const cur=curSet();
@@ -584,39 +709,38 @@ function renderTravel(){
   if(travel.arrived) $("travelStatus").textContent="🎉 Você chegou a "+(markerById(travel.to)||{}).name+"! Viagem de "+travel.dist+" km em "+travel.days+" dia(s).";
   else if(travel.active) $("travelStatus").textContent="🚶 Você está em "+(markerById(travel.path[travel.idx])||{}).name+" — passo "+(travel.idx+1)+" de "+travel.path.length+".";
   else if(travel.path.length) $("travelStatus").textContent="Rota calculada: "+travel.dist+" km · "+travel.days+" dia(s) · "+travel.path.length+" paradas. Inicie a viagem!";
+  else $("travelStatus").textContent="Nenhuma rota calculada ainda.";
 }
 
 /* ================= JSON ================= */
 function exportJSON(){
-  const cur=curSet();
-  const data={ app:"mapforge", version:"1.0.0", name:cur.name, counter:cur.counter, markers:cur.markers, routes:cur.routes };
-  const blob=new Blob([JSON.stringify(data,null,2)], {type:"application/json"});
-  const a=document.createElement("a");
-  a.href=URL.createObjectURL(blob);
-  a.download=cur.name.replace(/[^\w\-]+/g,"_")+".mapforge.json";
-  a.click(); setTimeout(()=>URL.revokeObjectURL(a.href), 1000);
+  const cur=curSet(),data={app:"mapforge",version:APP_VERSION,name:cur.name,counter:cur.counter,markers:cur.markers,routes:cur.routes};
+  const blob=new Blob([JSON.stringify(data,null,2)],{type:"application/json"});
+  const a=document.createElement("a");a.href=URL.createObjectURL(blob);
+  a.download=cur.name.replace(/[^\w\-]+/g,"_")+".mapforge.json";a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 }
 function importJSON(file){
+  if(!file){toast("Selecione um arquivo JSON.");return;}
+  if(file.size>2*1024*1024){toast("O arquivo excede o limite de 2 MB.");return;}
   const reader=new FileReader();
+  reader.onerror=()=>toast("Não foi possível ler o arquivo selecionado.");
   reader.onload=()=>{
     let data;
-    try{ data=JSON.parse(reader.result); }
-    catch(e){ toast("Esse arquivo não é um JSON válido."); return; }
-    if(!data||data.app!=="mapforge"||!Array.isArray(data.markers)||!Array.isArray(data.routes)){
-      toast("Esse JSON não é do MapForge."); return;
-    }
-    const copy={ id:"m"+Date.now(), name:data.name||"Mapa importado", counter:data.counter||data.markers.length+1, markers:data.markers, routes:data.routes };
-    sets.push(copy); currentId=copy.id; selId=copy.markers[0]?copy.markers[0].id:null;
-    travel={ from:null, to:null, path:[], dist:0, days:0, idx:0, active:false, arrived:false };
-    save(); renderAll(); toast("Mapa importado: "+copy.name);
+    try{data=JSON.parse(reader.result);}catch(e){toast("Esse arquivo não é um JSON válido.");return;}
+    const result=normalizeMapRecord(data,true);
+    if(!result.ok){toast(result.error);return;}
+    const copy=result.map;copy.id=makeId("m");
+    sets.push(copy);currentId=copy.id;selId=copy.markers[0]?copy.markers[0].id:null;
+    save();renderAll();toast("Mapa importado: "+copy.name);
   };
   reader.readAsText(file);
 }
-
 /* ================= Aleatório ================= */
 const RANDOM_NAMES=[["Vila","do Vento"],["Cidade","de Pedra"],["Masmorra","das Sombras"],["Floresta","Sussurrante"],["Lago","da Lua"],["Pico","do Trovão"],["Portal","Esquecido"],["Tesouro","Enterrado"]];
 function randomLoc(){
   const cur=curSet();
+  if(cur.markers.length>=MAX_MARKERS){toast("Limite de "+MAX_MARKERS+" locais por mapa atingido.");return;}
   const [a,b]=RANDOM_NAMES[Math.floor(Math.random()*RANDOM_NAMES.length)];
   const types=Object.keys(TYPES);
   const type=types[Math.floor(Math.random()*types.length)];
@@ -649,12 +773,12 @@ function bind(){
 
   $("setSelect").onchange=e=>{ currentId=e.target.value; const cur=curSet(); selId=cur.markers[0]?cur.markers[0].id:null; travel={ from:null, to:null, path:[], dist:0, days:0, idx:0, active:false, arrived:false }; save(); renderAll(); };
   $("btnNewSet").onclick=()=>{
-    const s={ id:"m"+Date.now(), name:"Novo mapa", counter:1, markers:[], routes:[] };
+    const s={ id:makeId("m"), name:"Novo mapa", counter:1, markers:[], routes:[] };
     sets.push(s); currentId=s.id; selId=null; save(); renderAll(); toast("Novo mapa criado.");
   };
   $("btnDupSet").onclick=()=>{
     const copy=JSON.parse(JSON.stringify(curSet()));
-    copy.id="m"+Date.now(); copy.name=curSet().name+" (cópia)";
+    copy.id=makeId("m"); copy.name=(curSet().name+" (cópia)").slice(0,MAX_NAME_LENGTH);
     sets.push(copy); currentId=copy.id; save(); renderAll(); toast("Mapa duplicado.");
   };
   $("btnDelSet").onclick=()=>{
@@ -670,6 +794,7 @@ function bind(){
   $("searchBox").oninput=renderList;
   $("btnNewLoc").onclick=()=>{
     const cur=curSet();
+    if(cur.markers.length>=MAX_MARKERS){toast("Limite de "+MAX_MARKERS+" locais por mapa atingido.");return;}
     const m={ id:"l"+(++cur.counter), name:"Novo local "+cur.counter, type:$("addType").value, desc:"", x:480, y:300 };
     cur.markers.push(m); selId=m.id; save(); renderAll();
   };
@@ -684,8 +809,8 @@ function bind(){
     if(addRoute(a,b)) renderAll();
   };
   // formulário de edição (só confirma valores, sem recriar o formulário)
-  $("f-name").addEventListener("change", e=>{ const m=markerById(selId); if(!m) return; m.name=e.target.value.trim()||m.name; save(); renderAll(); });
-  $("f-desc").addEventListener("change", e=>{ const m=markerById(selId); if(!m) return; m.desc=e.target.value; save(); renderAll(); });
+  $("f-name").addEventListener("change",e=>{const m=markerById(selId);if(!m)return;m.name=e.target.value.trim().slice(0,MAX_NAME_LENGTH)||m.name;save();renderAll();});
+  $("f-desc").addEventListener("change",e=>{const m=markerById(selId);if(!m)return;m.desc=e.target.value.slice(0,MAX_DESC_LENGTH);save();renderAll();});
   $("f-type").addEventListener("change", e=>{ const m=markerById(selId); if(!m) return; m.type=e.target.value; save(); renderAll(); });
   $("btnDelLoc").onclick=()=>{
     const m=markerById(selId); if(!m) return;
@@ -699,11 +824,10 @@ function bind(){
   // biblioteca
   $("btnSaveLib").onclick=()=>{
     const name=$("libName").value.trim()||curSet().name;
-    let lib=[]; try{ lib=JSON.parse(localStorage.getItem(LS_LIB)||"[]"); }catch(e){ lib=[]; }
-    lib=lib.filter(x=>x.name!==name);
-    lib.push({ name, savedAt:new Date().toLocaleDateString("pt-BR"), markers:curSet().markers.length, routes:curSet().routes.length, data:JSON.parse(JSON.stringify(curSet())) });
-    localStorage.setItem(LS_LIB, JSON.stringify(lib));
-    $("libName").value=""; renderLibrary(); toast("Mapa salvo na biblioteca: "+name);
+    const lib=readLibrary().filter(x=>x.name!==name);
+    lib.push({name:name.slice(0,MAX_NAME_LENGTH),savedAt:new Date().toLocaleDateString("pt-BR"),markers:curSet().markers.length,routes:curSet().routes.length,data:JSON.parse(JSON.stringify(curSet()))});
+    try{localStorage.setItem(LS_LIB,JSON.stringify(lib));$("libName").value="";renderLibrary();toast("Mapa salvo na biblioteca: "+name);}
+    catch(e){toast("Não foi possível salvar na biblioteca. O armazenamento do navegador está cheio.");}
   };
   // abas
   $("btnEditor").onclick=()=>{ $("editorView").style.display="block"; $("travelView").style.display="none"; renderAll(); };
@@ -724,7 +848,7 @@ function bind(){
     if(!travel.active||travel.arrived) return;
     if(travel.idx<travel.path.length-1){ travel.idx++; if(travel.idx===travel.path.length-1) travel.arrived=true; renderAll(); }
   };
-  $("btnResetTravel").onclick=()=>{ travel={ from:null, to:null, path:[], dist:0, days:0, idx:0, active:false, arrived:false }; renderAll(); };
+  $("btnResetTravel").onclick=()=>{travel=emptyTravel();renderAll();};
 
   bindCanvas($("mapCanvas"));
 }
@@ -732,22 +856,24 @@ function bind(){
 /* ================= Estado para testes ================= */
 window.MF={
   getState(){
-    const cur=curSet(), lp=longestPath();
+    const cur=curSet(),lp=longestPath();
     return {
-      name:cur.name, markerCount:cur.markers.length, markers:cur.markers.map(m=>({id:m.id,name:m.name,type:m.type,x:m.x,y:m.y})),
-      routeCount:cur.routes.length, routes:cur.routes.map(r=>({a:r.a,b:r.b,km:routeDist(r)})),
-      totalKm:totalKm(), longestKm:lp.dist, longestNodes:lp.nodes, orphanCount:orphans().length,
-      orphans:orphans().map(m=>m.name),
-      travel:{ from:travel.from, to:travel.to, path:travel.path.slice(), dist:travel.dist, days:travel.days, idx:travel.idx, active:travel.active, arrived:travel.arrived }
+      name:cur.name,markerCount:cur.markers.length,
+      markers:cur.markers.map(m=>({id:m.id,name:m.name,type:m.type,x:m.x,y:m.y})),
+      routeCount:cur.routes.length,routes:cur.routes.map(r=>({a:r.a,b:r.b,km:routeDist(r)})),
+      totalKm:totalKm(),longestKm:lp.dist,longestPathKm:lp.dist,
+      longestPathComplete:lp.complete,longestPathLimited:lp.limited,
+      longestNodes:lp.nodes,orphanCount:orphans().length,orphans:orphans().map(m=>m.name),
+      travel:{from:travel.from,to:travel.to,path:travel.path.slice(),dist:travel.dist,days:travel.days,idx:travel.idx,active:travel.active,arrived:travel.arrived}
     };
   }
 };
-
 /* ================= Init ================= */
 load();
 drawMascot();
 bind();
 renderAll();
+if(loadWarning) toast(loadWarning);
 </script>
 </body>
 </html>
