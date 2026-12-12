@@ -243,14 +243,13 @@ async def main():
                 "routes":[{"id":f"r{i}_{j}","a":f"n{i}","b":f"n{j}"} for i in range(20) for j in range(i+1,20)]}
             await upload_json(page,"dense-map.json",dense_map)
             st=await state(page)
-            check("grafo denso não dispara busca exponencial",st["longestPathLimited"] and not st["longestPathComplete"])
+            check("grafo denso não dispara busca exponencial",st["longestPathLimited"] and not st["longestPathComplete"],f'nome={st["name"]}, locais={st["markerCount"]}, limitado={st["longestPathLimited"]}, completo={st["longestPathComplete"]}, toast={await page.locator("#toast").inner_text()}')
 
             await page.evaluate("""() => {
               localStorage.setItem('mapforge_sets_v1','{json quebrado');
               localStorage.removeItem('mapforge_current_v1');
-              location.reload();
             }""")
-            await page.wait_for_timeout(200)
+            await page.reload()
             st=await state(page)
             check("armazenamento local corrompido recupera mapa de exemplo",
                   st["name"]=="Reino de Aurel" and st["markerCount"]==7)
